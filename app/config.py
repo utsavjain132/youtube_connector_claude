@@ -51,6 +51,14 @@ class Settings(BaseSettings):
     search_cache_ttl_seconds: int = 3_600
     search_cache_max_entries: int = 512
 
+    # --- Security ---
+    # Extra browser origins permitted to call this server, comma-separated. The
+    # server's own origin (from ``server_url``) is always allowed; requests with
+    # no ``Origin`` header (non-browser MCP clients) are allowed through.
+    allowed_origins: str = ""
+    # Per-user request budget for quota-consuming tools (token bucket).
+    rate_limit_per_minute: int = 60
+
     # --- Observability ---
     log_level: str = "INFO"
 
@@ -58,6 +66,26 @@ class Settings(BaseSettings):
     def google_redirect_uri(self) -> str:
         """The exact callback URL registered with Google for this server."""
         return f"{str(self.server_url).rstrip('/')}/auth/google/callback"
+
+    @property
+    def allowed_origin_set(self) -> frozenset[str]:
+        """Origins permitted on browser requests (server origin + configured)."""
+        origins = {self._origin_of(str(self.server_url))}
+        for raw in self.allowed_origins.split(","):
+            cleaned = raw.strip()
+            if cleaned:
+                origins.add(self._origin_of(cleaned))
+        return frozenset(origins)
+
+    @staticmethod
+    def _origin_of(url: str) -> str:
+        """Reduce a URL to its ``scheme://host[:port]`` origin, lower-cased."""
+        from urllib.parse import urlsplit
+
+        parts = urlsplit(url if "//" in url else f"//{url}")
+        scheme = (parts.scheme or "https").lower()
+        netloc = parts.netloc.lower()
+        return f"{scheme}://{netloc}" if netloc else url.lower().rstrip("/")
 
     @property
     def oauth_configured(self) -> bool:

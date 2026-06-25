@@ -21,6 +21,7 @@ from app.errors import (
     UpstreamError,
 )
 from app.models import MAX_RESULTS_CAP, Playlist, Privacy, Track
+from app.youtube.cache import SearchCache
 from app.youtube.quota import (
     COST_PLAYLIST_INSERT,
     COST_PLAYLIST_ITEM_INSERT,
@@ -45,10 +46,12 @@ class YouTubeClient:
         quota: QuotaTracker,
         *,
         http: httpx.AsyncClient,
+        cache: SearchCache | None = None,
     ) -> None:
         self._token = access_token
         self._quota = quota
         self._http = http
+        self._cache = cache
 
     @property
     def _headers(self) -> dict[str, str]:
@@ -94,6 +97,30 @@ class YouTubeClient:
 
         raise last_exc or UpstreamError("YouTube request failed after retries")
 
+    async def _charged_request(
+        self,
+        units: int,
+        operation: str,
+        method: str,
+        path: str,
+        *,
+        params: dict[str, Any] | None = None,
+        json: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Charge quota, then run the request, refunding if it never lands.
+
+        Quota is charged *before* the call so a batch can't overrun the budget
+        (see :class:`QuotaTracker`). But if the call ultimately fails, those
+        units were never actually consumed upstream — refund them so the local
+        estimate doesn't drift pessimistic and refuse affordable work later.
+        """
+        self._quota.charge(units, operation=operation)
+        try:
+            return await self._request(method, path, params=params, json=json)
+        except Exception:
+            self._quota.refund(units)
+            raise
+
     @staticmethod
     async def _backoff(attempt: int) -> None:
         delay = (2**attempt) * 0.5 + random.uniform(0, 0.5)
@@ -129,10 +156,20 @@ class YouTubeClient:
     # -- public operations -------------------------------------------------
 
     async def search_tracks(self, query: str, max_results: int) -> list[Track]:
-        """Search videos for a song/artist. Cost: 100 units (search.list)."""
+        """Search videos for a song/artist. Cost: 100 units (search.list).
+
+        Results are served from the shared :class:`SearchCache` when available;
+        a cache hit costs **zero** quota. Misses charge 100 units, fetch, and
+        populate the cache for subsequent identical queries.
+        """
         n = max(1, min(max_results, MAX_RESULTS_CAP))
-        self._quota.charge(COST_SEARCH, operation="search_tracks")
-        data = await self._request(
+        if self._cache is not None:
+            cached = self._cache.get(query, n)
+            if cached is not None:
+                return cached
+        data = await self._charged_request(
+            COST_SEARCH,
+            "search_tracks",
             "GET",
             "/search",
             params={
@@ -158,14 +195,17 @@ class YouTubeClient:
                     thumbnail=snip.get("thumbnails", {}).get("default", {}).get("url"),
                 )
             )
+        if self._cache is not None:
+            self._cache.put(query, n, tracks)
         return tracks
 
     async def create_playlist(
         self, title: str, description: str = "", privacy: Privacy = "private"
     ) -> Playlist:
         """Create an empty playlist. Cost: 50 units (playlists.insert)."""
-        self._quota.charge(COST_PLAYLIST_INSERT, operation="create_playlist")
-        data = await self._request(
+        data = await self._charged_request(
+            COST_PLAYLIST_INSERT,
+            "create_playlist",
             "POST",
             "/playlists",
             params={"part": "snippet,status"},
@@ -188,8 +228,9 @@ class YouTubeClient:
     async def list_my_playlists(self, max_results: int) -> list[Playlist]:
         """List the user's playlists. Cost: 1 unit (playlists.list)."""
         n = max(1, min(max_results, MAX_RESULTS_CAP))
-        self._quota.charge(COST_PLAYLIST_LIST, operation="list_my_playlists")
-        data = await self._request(
+        data = await self._charged_request(
+            COST_PLAYLIST_LIST,
+            "list_my_playlists",
             "GET",
             "/playlists",
             params={"part": "snippet,status,contentDetails", "mine": "true", "maxResults": n},
@@ -218,7 +259,6 @@ class YouTubeClient:
         seen: set[str] = set()
         page_token: str | None = None
         while True:
-            self._quota.charge(COST_PLAYLIST_ITEM_LIST, operation="list_playlist_items")
             params: dict[str, Any] = {
                 "part": "contentDetails",
                 "playlistId": playlist_id,
@@ -226,7 +266,13 @@ class YouTubeClient:
             }
             if page_token:
                 params["pageToken"] = page_token
-            data = await self._request("GET", "/playlistItems", params=params)
+            data = await self._charged_request(
+                COST_PLAYLIST_ITEM_LIST,
+                "list_playlist_items",
+                "GET",
+                "/playlistItems",
+                params=params,
+            )
             for item in data.get("items", []):
                 vid = item.get("contentDetails", {}).get("videoId")
                 if vid:
@@ -238,8 +284,9 @@ class YouTubeClient:
 
     async def add_video(self, playlist_id: str, video_id: str) -> None:
         """Append one video. Cost: 50 units (playlistItems.insert)."""
-        self._quota.charge(COST_PLAYLIST_ITEM_INSERT, operation="add_track")
-        await self._request(
+        await self._charged_request(
+            COST_PLAYLIST_ITEM_INSERT,
+            "add_track",
             "POST",
             "/playlistItems",
             params={"part": "snippet"},

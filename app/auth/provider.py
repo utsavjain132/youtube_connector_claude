@@ -65,7 +65,12 @@ class YouTubeOAuthProvider(
         # this MCP authorization request (PKCE challenge, client redirect, etc.).
         state = secrets.token_urlsafe(32)
         self._store.put_pending(
-            state, PendingAuthorization(client_id=client.client_id, params=params)
+            state,
+            PendingAuthorization(
+                client_id=client.client_id,
+                params=params,
+                expires_at=time.time() + _AUTH_CODE_TTL,
+            ),
         )
         return self._google.authorization_url(state)
 
@@ -87,7 +92,7 @@ class YouTubeOAuthProvider(
         self._store.put_google(
             GoogleCredentials(
                 subject=subject,
-                email=identity.title,
+                display_name=identity.title,
                 access_token=tokens.access_token,
                 refresh_token=tokens.refresh_token,
                 expires_at=time.time() + tokens.expires_in,

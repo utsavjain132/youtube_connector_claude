@@ -18,7 +18,9 @@ from app.auth.google import GoogleOAuthClient
 from app.auth.provider import YouTubeOAuthProvider
 from app.auth.store import TokenStore
 from app.config import Settings, get_settings
-from app.errors import AuthExpired
+from app.errors import AuthExpired, RateLimited
+from app.rate_limit import RateLimiter
+from app.youtube.cache import SearchCache
 from app.youtube.client import YouTubeClient
 from app.youtube.quota import QuotaTracker
 
@@ -30,6 +32,8 @@ class Services:
     settings: Settings
     store: TokenStore
     quota: QuotaTracker
+    cache: SearchCache
+    rate_limiter: RateLimiter
     http: httpx.AsyncClient
     google: GoogleOAuthClient
     provider: YouTubeOAuthProvider
@@ -48,6 +52,11 @@ class Services:
         if access is None or not access.subject:
             raise AuthExpired("Not authenticated. Connect your YouTube account first.")
 
+        if not self.rate_limiter.allow(access.subject):
+            raise RateLimited(
+                "You're sending requests too quickly. Please wait a moment and try again."
+            )
+
         creds = self.store.get_google(access.subject)
         if creds is None:
             raise AuthExpired("No YouTube credentials on file. Please reconnect your account.")
@@ -61,7 +70,7 @@ class Services:
             creds.expires_at = time.time() + tokens.expires_in
             self.store.put_google(creds)
 
-        return YouTubeClient(creds.access_token, self.quota, http=self.http)
+        return YouTubeClient(creds.access_token, self.quota, http=self.http, cache=self.cache)
 
 
 def build_services() -> Services:
@@ -69,6 +78,11 @@ def build_services() -> Services:
     settings = get_settings()
     store = TokenStore()
     quota = QuotaTracker(settings.youtube_quota_daily, floor=settings.youtube_quota_floor)
+    cache = SearchCache(
+        settings.search_cache_ttl_seconds,
+        settings.search_cache_max_entries,
+    )
+    rate_limiter = RateLimiter(settings.rate_limit_per_minute)
     http = httpx.AsyncClient(timeout=httpx.Timeout(30.0))
     google = GoogleOAuthClient(settings, http)
     provider = YouTubeOAuthProvider(settings, store, google)
@@ -76,6 +90,8 @@ def build_services() -> Services:
         settings=settings,
         store=store,
         quota=quota,
+        cache=cache,
+        rate_limiter=rate_limiter,
         http=http,
         google=google,
         provider=provider,

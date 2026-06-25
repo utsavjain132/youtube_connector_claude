@@ -9,8 +9,6 @@ Built by Utsav Jain.
 from __future__ import annotations
 
 import logging
-from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
 
 from mcp.server.auth.settings import (
     AuthSettings,
@@ -24,6 +22,7 @@ from app.auth.provider import MCP_SCOPE
 from app.auth.routes import register_routes
 from app.config import get_settings
 from app.logging_config import configure_logging
+from app.middleware import CorrelationIdMiddleware, OriginValidationMiddleware
 from app.services import Services, build_services
 from app.tools import register_tools
 
@@ -39,16 +38,15 @@ INSTRUCTIONS = (
 def build_server() -> FastMCP:
     settings = get_settings()
     configure_logging(settings.log_level)
+    if not settings.oauth_configured:
+        _log.warning("Google OAuth credentials are not set; auth will fail until configured.")
     services: Services = build_services()
 
-    @asynccontextmanager
-    async def lifespan(_server: FastMCP) -> AsyncIterator[None]:
-        if not settings.oauth_configured:
-            _log.warning("Google OAuth credentials are not set; auth will fail until configured.")
-        try:
-            yield
-        finally:
-            await services.aclose()
+    # NOTE: do NOT pass a `lifespan` that closes shared resources here. With
+    # `stateless_http=True`, FastMCP attaches the constructor `lifespan` to the
+    # low-level MCP server, which runs *once per request* — so a closing lifespan
+    # would tear down the shared httpx client after the first call. The client
+    # lives for the whole process and is released on shutdown.
 
     auth = AuthSettings(
         issuer_url=AnyHttpUrl(str(settings.server_url)),
@@ -72,7 +70,6 @@ def build_server() -> FastMCP:
         streamable_http_path="/mcp",
         auth=auth,
         auth_server_provider=services.provider,
-        lifespan=lifespan,
     )
 
     register_routes(mcp, services)
@@ -81,8 +78,25 @@ def build_server() -> FastMCP:
 
 
 def main() -> None:
+    import uvicorn
+
     server = build_server()
-    server.run(transport="streamable-http")
+    settings = get_settings()
+    app = server.streamable_http_app()
+    # Origin check is added last so it runs first (outermost): reject cross-site
+    # browser requests before any work, then tag the survivors with a request id.
+    app.add_middleware(CorrelationIdMiddleware)
+    app.add_middleware(OriginValidationMiddleware, allowed_origins=settings.allowed_origin_set)
+
+    # log_config=None: keep our JSON root handler instead of uvicorn's text
+    # formatters, so all logs render consistently (see app.logging_config).
+    uvicorn.run(
+        app,
+        host=settings.host,
+        port=settings.port,
+        log_config=None,
+        log_level=settings.log_level.lower(),
+    )
 
 
 if __name__ == "__main__":

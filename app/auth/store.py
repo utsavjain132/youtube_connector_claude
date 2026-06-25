@@ -47,16 +47,37 @@ class TokenStore:
 
     def put_pending(self, state: str, pending: PendingAuthorization) -> None:
         with self._lock:
+            self._sweep_expired_locked()
             self._pending[state] = pending
 
     def pop_pending(self, state: str) -> PendingAuthorization | None:
         with self._lock:
-            return self._pending.pop(state, None)
+            pending = self._pending.pop(state, None)
+        # A consent the user took too long to complete is treated as absent.
+        if pending is not None and pending.expires_at < time.time():
+            return None
+        return pending
+
+    def _sweep_expired_locked(self) -> None:
+        """Drop expired pending authorizations and auth codes.
+
+        Called opportunistically under the lock whenever new short-lived state
+        is stored, so abandoned transactions cannot accumulate without bound in
+        this in-memory store. Cheap: both maps are small in practice.
+        """
+        now = time.time()
+        for state, pending in list(self._pending.items()):
+            if pending.expires_at < now:
+                del self._pending[state]
+        for code, auth in list(self._auth_codes.items()):
+            if auth.expires_at < now:
+                del self._auth_codes[code]
 
     # -- MCP authorization codes -------------------------------------------
 
     def put_auth_code(self, code: AuthorizationCode) -> None:
         with self._lock:
+            self._sweep_expired_locked()
             self._auth_codes[code.code] = code
 
     def get_auth_code(self, code: str) -> AuthorizationCode | None:

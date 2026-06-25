@@ -7,6 +7,7 @@ import pytest
 import respx
 
 from app.errors import AuthExpired, NotFound, QuotaExceeded
+from app.youtube.cache import SearchCache
 from app.youtube.client import API_BASE, YouTubeClient
 from app.youtube.quota import QuotaTracker
 
@@ -42,6 +43,36 @@ async def test_search_tracks_parses_and_charges() -> None:
     assert tracks[0].video_id == "abc123"
     assert tracks[0].url == "https://www.youtube.com/watch?v=abc123"
     assert q.used_today == 100  # search.list costs 100
+
+
+@respx.mock
+async def test_search_cache_makes_repeat_query_free() -> None:
+    route = respx.get(f"{API_BASE}/search").mock(
+        return_value=httpx.Response(
+            200,
+            json={"items": [{"id": {"videoId": "v"}, "snippet": {"title": "t"}}]},
+        )
+    )
+    q = QuotaTracker(daily_limit=10_000)
+    cache = SearchCache(ttl_seconds=100, max_entries=8)
+    yt = YouTubeClient("fake-token", q, http=httpx.AsyncClient(), cache=cache)
+    first = await yt.search_tracks("hello", 5)
+    second = await yt.search_tracks("hello", 5)  # identical -> cache hit
+    assert [t.video_id for t in first] == [t.video_id for t in second] == ["v"]
+    assert route.call_count == 1  # network hit only once
+    assert q.used_today == 100  # charged once, not twice
+
+
+@respx.mock
+async def test_failed_search_refunds_quota() -> None:
+    respx.get(f"{API_BASE}/search").mock(
+        return_value=httpx.Response(404, json={"error": {"message": "nope"}})
+    )
+    q = QuotaTracker(daily_limit=10_000)
+    yt = _client(q)
+    with pytest.raises(NotFound):
+        await yt.search_tracks("hello", 5)
+    assert q.used_today == 0  # 100 charged, then refunded when the call failed
 
 
 @respx.mock

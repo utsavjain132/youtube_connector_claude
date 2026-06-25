@@ -56,10 +56,10 @@ docker-run: ## Run the image locally on :8000 (reads .env)
 
 ## --- Railway -----------------------------------------------------------
 
-railway-up: ## Deploy current code to Railway
+up: ## Deploy current code to Railway
 	railway up
 
-railway-logs: ## Tail deployment logs
+logs: ## Tail deployment logs
 	railway logs
 
 railway-vars: ## List service variables
